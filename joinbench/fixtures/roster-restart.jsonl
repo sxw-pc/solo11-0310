@@ -1,0 +1,11 @@
+{"op":"open-lane","system":"producer","action":"create","data":{"lane":"refrigerated","at":0,"roster":[{"producer":"handheld","role":"scan","disorder":20,"idle_after":25},{"producer":"east-scale","role":"weigh","disorder":20,"idle_after":20},{"producer":"west-scale","role":"weigh","disorder":20,"idle_after":5}]}}
+{"op":"initial-blocked","system":"producer","action":"advance","data":{"lane":"refrigerated","at":0}}
+{"op":"first-scale","system":"producer","action":"event","data":{"lane":"refrigerated","producer":"east-scale","epoch":1,"sequence":1,"at":1,"time":30,"cargo":"crate-7","dock":"D2","grams":1000}}
+{"op":"east-seals-40","system":"producer","action":"progress","data":{"lane":"refrigerated","producer":"east-scale","epoch":1,"at":2,"through":40}}
+{"op":"replace-east","system":"producer","action":"rotate","data":{"lane":"refrigerated","producer":"east-scale","epoch":1,"at":3}}
+{"op":"stale-east","system":"producer","action":"event","data":{"lane":"refrigerated","producer":"east-scale","epoch":1,"sequence":2,"at":3,"time":44,"cargo":"crate-7","dock":"D2","grams":1000}}
+{"op":"closed-by-old-epoch","system":"producer","action":"event","data":{"lane":"refrigerated","producer":"east-scale","epoch":2,"sequence":1,"at":4,"time":40,"cargo":"crate-7","dock":"D2","grams":1000}}
+{"op":"good-new-epoch","system":"producer","action":"event","data":{"lane":"refrigerated","producer":"east-scale","epoch":2,"sequence":1,"at":4,"time":41,"cargo":"crate-7","dock":"D2","grams":1000}}
+{"op":"handheld-50","system":"producer","action":"progress","data":{"lane":"refrigerated","producer":"handheld","epoch":1,"at":5,"through":50}}
+{"op":"advance-with-idle-west","system":"producer","action":"advance","data":{"lane":"refrigerated","at":5}}
+{"op":"all-idle-freeze","system":"producer","action":"advance","data":{"lane":"refrigerated","at":31}}
