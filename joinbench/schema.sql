@@ -1,5 +1,10 @@
 CREATE TABLE IF NOT EXISTS command_journal (
-    seq INTEGER PRIMARY KEY, op TEXT UNIQUE NOT NULL, raw TEXT NOT NULL
+    seq INTEGER PRIMARY KEY, op TEXT UNIQUE NOT NULL, raw TEXT NOT NULL,
+    -- Highest command sequence whose publications were committed when this command
+    -- ran. Multi-phase evaluations register before their snapshot and publish later,
+    -- so a feed reader that ran while such an evaluation was paused must not see those
+    -- publications during an empty-database replay even though its own seq is higher.
+    read_horizon INTEGER
 );
 CREATE TABLE IF NOT EXISTS command_results (
     seq INTEGER PRIMARY KEY REFERENCES command_journal(seq), result TEXT NOT NULL
@@ -28,6 +33,7 @@ CREATE TABLE IF NOT EXISTS events (
     epoch INTEGER NOT NULL, sequence INTEGER NOT NULL,
     role TEXT NOT NULL, event_time INTEGER NOT NULL,
     cargo TEXT NOT NULL, dock TEXT NOT NULL, grams INTEGER, observed_at INTEGER NOT NULL,
+    accepted_seq INTEGER NOT NULL REFERENCES command_journal(seq),
     FOREIGN KEY (lane,producer,epoch) REFERENCES epoch_history(lane,producer,epoch)
 );
 CREATE INDEX IF NOT EXISTS event_join_lookup
@@ -79,6 +85,9 @@ CREATE TABLE IF NOT EXISTS publications (
     prior_phase TEXT CHECK(prior_phase IN ('provisional','withdrawn')),
     kind TEXT NOT NULL CHECK(kind IN ('provisional','retract','final')),
     payload TEXT NOT NULL, watermark INTEGER,
+    -- Command sequence whose transaction published this row. A consumer started under
+    -- an earlier read horizon must not observe it, matching the live interleaving.
+    published_seq INTEGER NOT NULL,
     UNIQUE(contract,scan,revision,kind),
     FOREIGN KEY (contract,scan) REFERENCES decisions(contract,scan)
 );
@@ -119,5 +128,31 @@ CREATE TABLE IF NOT EXISTS sink_records (
     action TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (route,scan)
 );
+
+-- Multi-phase contract evaluation. A run is registered (and thus ordered in the
+-- command journal) before its read-only investigation opens its WAL snapshot, so
+-- evidence admitted afterwards is invisible both live and during an empty-database
+-- replay. Group scopes serialize only writers that touch the same allocation group.
+CREATE TABLE IF NOT EXISTS evaluation_runs (
+    seq INTEGER PRIMARY KEY REFERENCES command_journal(seq),
+    contract TEXT NOT NULL, actor TEXT NOT NULL, lane TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('gathering','claimed','committed','abandoned')),
+    read_horizon INTEGER
+);
+CREATE TABLE IF NOT EXISTS evaluation_scopes (
+    contract TEXT NOT NULL, cargo TEXT NOT NULL, dock TEXT NOT NULL,
+    owner_seq INTEGER NOT NULL REFERENCES evaluation_runs(seq),
+    PRIMARY KEY (contract,cargo,dock)
+);
+-- The durable read set of an investigation: every evidence row and closure fact it
+-- actually observed, with the admission sequence proving what had been committed
+-- before the snapshot opened. Audit can separate these reads from later writes.
+CREATE TABLE IF NOT EXISTS evaluation_reads (
+    seq INTEGER NOT NULL REFERENCES evaluation_runs(seq),
+    kind TEXT NOT NULL CHECK(kind IN ('scan','weight','frontier','policy','decision','reservation')),
+    event_id TEXT, accepted_seq INTEGER, event_time INTEGER, detail TEXT NOT NULL,
+    PRIMARY KEY (seq,kind,event_id,detail)
+);
+CREATE INDEX IF NOT EXISTS evaluation_reads_seq ON evaluation_reads(seq,kind,accepted_seq);
 PRAGMA application_id=0x4A4F494E;
-PRAGMA user_version=1;
+PRAGMA user_version=2;

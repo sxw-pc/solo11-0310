@@ -7,7 +7,7 @@ import sys
 
 from . import evidence
 from .model import Refused, decode, encode
-from .store import ACTIONS, INSPECTORS, apply_all, audit, connect, execute, raw_inputs, read_commands, replay, transaction
+from .store import ACTION_NAMES, INSPECTORS, apply_all, audit, connect, execute, raw_inputs, read_commands, replay, transaction
 
 
 FIXTURES = Path(__file__).with_name("fixtures")
@@ -18,7 +18,7 @@ def parser():
     options = argparse.ArgumentParser(prog="joinbench", description="Cold-dock event-time arbitration")
     options.add_argument("--db", required=True, help="SQLite state file")
     commands = options.add_subparsers(dest="command", required=True)
-    for system, handlers in ACTIONS.items():
+    for system, handlers in ACTION_NAMES.items():
         group = commands.add_parser(system)
         actions = group.add_subparsers(dest="action", required=True)
         inspect = actions.add_parser("show")
@@ -52,7 +52,7 @@ def parser():
 
 def process(db, args):
     system = args.command
-    if system in ACTIONS:
+    if system in ACTION_NAMES:
         if args.action == "show":
             with transaction(db):
                 return INSPECTORS[system](db, args.name)

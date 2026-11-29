@@ -28,8 +28,20 @@ def sync(db, data, seq):
     fields(data, "route", "limit")
     current = route(db, data["route"])
     limit = number(data["limit"], 1, 1000)
-    items = db.execute("SELECT * FROM publications WHERE contract=? AND publication>? ORDER BY publication LIMIT ?",
-                       (current["contract"], current["cursor"], limit)).fetchall()
+    # During an empty-database replay, bound the feed to publications committed by the
+    # sequence of this sync command, matching what the original interleaved run saw.
+    from . import store
+    horizon = store.replay_horizon() if store.replay_active() else None
+    if horizon is None:
+        items = db.execute("""
+            SELECT * FROM publications WHERE contract=? AND publication>?
+            ORDER BY publication LIMIT ?
+            """, (current["contract"], current["cursor"], limit)).fetchall()
+    else:
+        items = db.execute("""
+            SELECT * FROM publications WHERE contract=? AND publication>? AND published_seq<=?
+            ORDER BY publication LIMIT ?
+            """, (current["contract"], current["cursor"], horizon, limit)).fetchall()
     cursor, created = current["cursor"], []
     for item in items:
         cursor = item["publication"]

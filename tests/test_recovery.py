@@ -117,7 +117,7 @@ class DiskTests(unittest.TestCase):
         self.cli("replay", "--target", str(self.database), status=2)
         self.assertEqual(json.loads(self.cli("audit", db=target)), original)
 
-    def test_crash_during_retraction_rolls_back_feed_result_and_journal_together(self):
+    def test_crash_during_publish_abandons_the_registered_run_and_same_op_finishes_it(self):
         commands = fixture()
         stop = next(i for i, item in enumerate(commands) if item["op"] == "hint-changed")
         with connect(self.database) as db:
@@ -134,15 +134,26 @@ class DiskTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "interruption"):
                     execute(db, commands[stop])
         with connect(self.database) as db:
-            self.assertEqual(snapshot(db), baseline)
-            self.assertEqual(raw_inputs(db), journal)
-            self.assertTrue(audit(db)["verified"])
+            # The multi-phase command was journaled before its snapshot opened, but
+            # the publish transaction rolled back: no partial feed and no held scope.
+            self.assertEqual(snapshot(db)["publications"], baseline["publications"])
+            self.assertEqual(snapshot(db)["evaluation_scopes"], [])
+            run = db.execute("SELECT state FROM evaluation_runs WHERE seq=(SELECT seq FROM command_journal "
+                             "WHERE op='hint-changed')").fetchone()
+            self.assertEqual(run["state"], "abandoned")
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM command_results WHERE seq=(SELECT seq FROM command_journal WHERE op='hint-changed')"
+            ).fetchone())
+            # The registered command is part of the durable journal and stays ordered.
+            self.assertEqual(len(raw_inputs(db)), len(journal) + 1)
+            # Retrying the same operation id reclaims the abandoned run and completes it.
             result = execute(db, commands[stop])
             self.assertEqual(result["changes"], {"provisional": 1})
             repeated = execute(db, commands[stop])
             self.assertEqual(repeated, result | {"replayed": True})
             publications = db.execute("SELECT kind FROM publications WHERE contract='dock-advice' ORDER BY publication")
             self.assertEqual([row[0] for row in publications], ["provisional", "retract", "provisional"])
+            self.assertTrue(audit(db)["verified"])
 
     def test_sink_write_and_receipt_abort_together_and_can_retry_same_input(self):
         commands = fixture()

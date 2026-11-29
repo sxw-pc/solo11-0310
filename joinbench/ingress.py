@@ -91,8 +91,8 @@ def event(db, data, seq):
         reason = "producer_coverage_closed"
     if reason is not None:
         return quarantine(db, seq, key, reason, state, source, data)
-    db.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-               (key, lane, producer, epoch, sequence, source["role"], event_time, cargo, dock, grams, at))
+    db.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+               (key, lane, producer, epoch, sequence, source["role"], event_time, cargo, dock, grams, at, seq))
     highest = max(event_time, source["max_seen"]) if source["max_seen"] is not None else event_time
     db.execute("UPDATE producers SET max_seen=? WHERE lane=? AND producer=?", (highest, lane, producer))
     activity(db, lane, producer, at)

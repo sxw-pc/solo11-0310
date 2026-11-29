@@ -5,6 +5,13 @@ from collections import Counter
 from .model import choice, decode, encode, fields, identifier, number, reject_unless, row
 
 
+# Test seam: fired inside the read-only investigation transaction, after every
+# evidence row has been read and the publication plan frozen, but before the
+# write transaction that publishes. Pausing here holds only a WAL snapshot.
+def INVESTIGATION_BARRIER(contract, seq):
+    return None
+
+
 def authority(db, contract):
     return row(db, "SELECT * FROM grants WHERE contract=?", (identifier(contract),), "ungranted_contract")
 
@@ -56,41 +63,14 @@ def install(db, data, seq):
     return {"status": "policy_installed", "contract": contract, "version": version, "starts": starts}
 
 
-def candidates(db, scan, policy, reserved):
-    start, end = scan["event_time"] - policy["earlier"], scan["event_time"] + policy["later"]
-    options = db.execute("""
-        SELECT event_id,event_time,grams,producer,epoch,sequence FROM events
-        WHERE lane=? AND role='weigh' AND cargo=? AND dock=? AND event_time BETWEEN ? AND ?
-        ORDER BY event_time,producer,epoch,sequence
-        """, (scan["lane"], scan["cargo"], scan["dock"], start, end))
-    return [weight for weight in options if weight["event_id"] not in reserved]
-
-
-def decide(db, auth, scan, policy, reserved):
-    eligible = candidates(db, scan, policy, reserved)
-    payload = {"cargo": scan["cargo"], "dock": scan["dock"], "scan_time": scan["event_time"],
-               "policy": policy["version"], "weight": None}
-    if not eligible:
-        return payload | {"verdict": "hold_missing"}
-    if auth["purpose"] == "gate_permit" and len(eligible) != 1:
-        return payload | {"verdict": "hold_ambiguous", "conflicting_weights": [w["event_id"] for w in eligible]}
-    # candidates are already sorted by event time and producer identity for tie breaks.
-    selected = min(eligible, key=lambda weight: abs(weight["event_time"] - scan["event_time"]))
-    weight = selected["event_id"]
-    reserved.add(weight)
-    verdict = "matched" if policy["min_grams"] <= selected["grams"] <= policy["max_grams"] else "hold_weight"
-    return payload | {"verdict": verdict, "weight": weight, "weight_time": selected["event_time"],
-                      "grams": selected["grams"]}
-
-
-def publish(db, contract, scan, revision, replaces, kind, payload, watermark, prior_phase):
+def publish(db, contract, scan, revision, replaces, kind, payload, watermark, prior_phase, published_seq):
     db.execute("""
-        INSERT INTO publications(contract,scan,revision,replaces,kind,payload,watermark,prior_phase)
-        VALUES(?,?,?,?,?,?,?,?)
-        """, (contract, scan, revision, replaces, kind, payload, watermark, prior_phase))
+        INSERT INTO publications(contract,scan,revision,replaces,kind,payload,watermark,prior_phase,published_seq)
+        VALUES(?,?,?,?,?,?,?,?,?)
+        """, (contract, scan, revision, replaces, kind, payload, watermark, prior_phase, published_seq))
 
 
-def record(db, contract, scan, old, payload, final, frontier):
+def record(db, contract, scan, old, payload, final, frontier, seq):
     new = encode(payload)
     previous = old["revision"] if old is not None else None
     prior_phase = None
@@ -106,27 +86,90 @@ def record(db, contract, scan, old, payload, final, frontier):
         """, (contract, scan, payload["policy"], revision, phase, new, watermark))
     if final and payload["weight"] is not None:
         db.execute("INSERT INTO reservations VALUES(?,?,?)", (contract, scan, payload["weight"]))
-    publish(db, contract, scan, revision, previous, phase, new, watermark, prior_phase)
+    publish(db, contract, scan, revision, previous, phase, new, watermark, prior_phase, seq)
     return phase
 
 
-def evaluate(db, data, seq):
-    fields(data, "contract", "actor")
-    contract = identifier(data["contract"])
+def log_read(reads, kind, detail, event_id=None, accepted_seq=None, event_time=None):
+    """Capture one row the investigation actually observed under its snapshot."""
+    reads.append({"kind": kind, "event_id": event_id, "accepted_seq": accepted_seq,
+                  "event_time": event_time, "detail": detail})
+
+
+def discover_evaluate(db, contract, actor):
+    """Read-only validation and discovery of the allocation groups this run touches."""
+    fields({"contract": contract, "actor": actor}, "contract", "actor")
+    contract = identifier(contract)
     auth = opened(db, contract)
-    verify_owner(auth, data["actor"])
+    verify_owner(auth, actor)
+    groups = [tuple(item) for item in db.execute("""
+        SELECT DISTINCT cargo,dock FROM events
+        WHERE lane=? AND role='scan' ORDER BY cargo,dock
+        """, (auth["lane"],))]
+    return auth, contract, groups
+
+
+def decide_with_reads(db, auth, scan, policy, reserved, reads):
+    start, end = scan["event_time"] - policy["earlier"], scan["event_time"] + policy["later"]
+    options = db.execute("""
+        SELECT event_id,event_time,grams,producer,epoch,sequence,accepted_seq FROM events
+        WHERE lane=? AND role='weigh' AND cargo=? AND dock=? AND event_time BETWEEN ? AND ?
+        ORDER BY event_time,producer,epoch,sequence
+        """, (scan["lane"], scan["cargo"], scan["dock"], start, end)).fetchall()
+    eligible = []
+    for weight in options:
+        # Every candidate row the window query actually returned, reserved or not.
+        log_read(reads, "weight", encode({"window": [start, end], "reserved": weight["event_id"] in reserved}),
+                 event_id=weight["event_id"], accepted_seq=weight["accepted_seq"],
+                 event_time=weight["event_time"])
+        if weight["event_id"] not in reserved:
+            eligible.append(weight)
+    payload = {"cargo": scan["cargo"], "dock": scan["dock"], "scan_time": scan["event_time"],
+               "policy": policy["version"], "weight": None}
+    if not eligible:
+        return payload | {"verdict": "hold_missing"}
+    if auth["purpose"] == "gate_permit" and len(eligible) != 1:
+        return payload | {"verdict": "hold_ambiguous", "conflicting_weights": [w["event_id"] for w in eligible]}
+    # candidates are already sorted by event time and producer identity for tie breaks.
+    selected = min(eligible, key=lambda weight: abs(weight["event_time"] - scan["event_time"]))
+    weight = selected["event_id"]
+    reserved.add(weight)
+    verdict = "matched" if policy["min_grams"] <= selected["grams"] <= policy["max_grams"] else "hold_weight"
+    return payload | {"verdict": verdict, "weight": weight, "weight_time": selected["event_time"],
+                      "grams": selected["grams"]}
+
+
+def investigate(db, auth, contract, seq):
+    """Read-only snapshot phase: scan, pick and freeze a publication plan.
+
+    The whole investigation runs in one deferred read transaction, so all rows
+    share a single WAL snapshot. Evidence admitted after the snapshot opened is
+    never visible here and never re-read at publish time.
+    """
     lane = auth["lane"]
+    horizon = db.execute("SELECT MAX(seq) AS horizon FROM command_journal").fetchone()["horizon"]
     frontier = db.execute("SELECT frontier FROM lanes WHERE lane=?", (lane,)).fetchone()[0]
     policies = db.execute("SELECT * FROM contract_versions WHERE contract=? ORDER BY starts", (contract,)).fetchall()
     starts = [policy["starts"] for policy in policies]
     decisions = {old["scan"]: old for old in db.execute("SELECT * FROM decisions WHERE contract=?", (contract,))}
     reserved = {result[0] for result in db.execute("SELECT weight FROM reservations WHERE contract=?", (contract,))}
+    reads = []
+    log_read(reads, "frontier", encode({"lane": lane, "frontier": frontier}))
+    for policy in policies:
+        log_read(reads, "policy", encode(dict(policy)))
+    for old in decisions.values():
+        log_read(reads, "decision", encode({"revision": old["revision"], "phase": old["phase"]}),
+                 event_id=old["scan"])
+    for weight in sorted(reserved):
+        log_read(reads, "reservation", encode({"weight": weight}), event_id=weight)
     open_groups = set()
-    counts = Counter()
     changes = []
+    unchanged = 0
     for scan in db.execute("""
         SELECT * FROM events WHERE lane=? AND role='scan' ORDER BY event_time,producer,epoch,sequence
         """, (lane,)):
+        log_read(reads, "scan", encode({"observed_at": scan["observed_at"]}), event_id=scan["event_id"],
+                 accepted_seq=scan["accepted_seq"], event_time=scan["event_time"])
         key = scan["event_id"]
         old = decisions.get(key)
         if old is not None and old["phase"] == "final":
@@ -138,19 +181,60 @@ def evaluate(db, data, seq):
                  and group not in open_groups)
         if not final:
             open_groups.add(group)
-        payload = decide(db, auth, scan, policy, reserved)
+        payload = decide_with_reads(db, auth, scan, policy, reserved, reads)
         if old is not None and old["payload"] == encode(payload):
             if not final:
-                counts["unchanged"] += 1
+                unchanged += 1
                 continue
-        elif old is not None:
+        changes.append({"scan": key, "old": old, "payload": payload, "final": final})
+    # Test seam: the snapshot is fully read and the plan frozen, nothing is published yet.
+    INVESTIGATION_BARRIER(contract, seq)
+    return {"contract": contract, "lane": lane, "frontier": frontier, "horizon": horizon,
+            "changes": changes, "reads": reads, "unchanged": unchanged}
+
+
+def commit_plan(db, plan, seq):
+    """Short write transaction: validate the held scopes and publish the frozen plan."""
+    contract, frontier = plan["contract"], plan["frontier"]
+    counts = Counter()
+    if plan["unchanged"]:
+        counts["unchanged"] = plan["unchanged"]
+    for change in plan["changes"]:
+        old = change["old"]
+        if old is not None and old["payload"] != encode(change["payload"]):
             # Withdraw all prior allocations before publishing any replacement in this run.
-            publish(db, contract, key, old["revision"], old["revision"], "retract", old["payload"], None, "provisional")
-        changes.append((key, old, payload, final))
-    for key, old, payload, final in changes:
-        status = record(db, contract, key, old, payload, final, frontier)
+            publish(db, contract, change["scan"], old["revision"], old["revision"], "retract",
+                    old["payload"], None, "provisional", seq)
+    for change in plan["changes"]:
+        status = record(db, contract, change["scan"], change["old"], change["payload"], change["final"],
+                        frontier, seq)
         counts[status] += 1
-    return {"status": "evaluated", "contract": contract, "frontier": frontier, "changes": dict(counts)}
+    db.executemany("""
+        INSERT INTO evaluation_reads(seq,kind,event_id,accepted_seq,event_time,detail)
+        VALUES(?,?,?,?,?,?)
+        """, [(seq, item["kind"], item["event_id"], item["accepted_seq"], item["event_time"], item["detail"])
+              for item in plan["reads"]])
+    db.execute("UPDATE evaluation_runs SET state='committed',read_horizon=? WHERE seq=?", (plan["horizon"], seq))
+    db.execute("DELETE FROM evaluation_scopes WHERE owner_seq=?", (seq,))
+    return {"status": "evaluated", "contract": contract, "frontier": frontier, "changes": dict(counts),
+            "read_horizon": plan["horizon"]}
+
+
+def abandon(db, seq):
+    db.execute("UPDATE evaluation_runs SET state='abandoned' WHERE seq=?", (seq,))
+    db.execute("DELETE FROM evaluation_scopes WHERE owner_seq=?", (seq,))
+
+
+def evaluate(db, data, seq):
+    """Synchronous single-transaction evaluation for callers already inside a write txn.
+
+    The production command path in store.py runs the same discovery, investigation
+    and commit primitives as separate short transactions so the slow read phase
+    never holds the database write lock.
+    """
+    auth, contract, _ = discover_evaluate(db, data["contract"], data["actor"])
+    plan = investigate(db, auth, contract, seq)
+    return commit_plan(db, plan, seq)
 
 
 def inspect(db, contract):
